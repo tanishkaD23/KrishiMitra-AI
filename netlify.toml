@@ -43,6 +43,12 @@
   to = "/about.html"
   status = 200
 
+# Netlify Serverless Function for KrishiSathi Chatbot
+[[redirects]]
+  from = "/api/krishisathi/chat"
+  to = "/.netlify/functions/chat"
+  status = 200
+
 # Fallback for unknown routes to Login page (auth guard redirects authenticated users to Dashboard)
 [[redirects]]
   from = "/*"

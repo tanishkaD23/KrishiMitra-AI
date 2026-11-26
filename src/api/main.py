@@ -36,6 +36,9 @@ from src.krishisathi.gnani_voice import (
     parse_raw_multipart_or_json,
 )
 from src.weather.live_weather import fetch_open_meteo_weather
+from src.disease.disease_classifier import get_disease_classifier, PLANTVILLAGE_CLASSES, DISEASE_KNOWLEDGE
+from src.mandi.mandi_tracker import get_mandi_tracker, OFFICIAL_MSP
+from src.whatsapp.whatsapp_service import get_whatsapp_service
 from src.api.platform_services import (
     ensure_platform_tables,
     register_user,
@@ -89,6 +92,9 @@ ensure_platform_tables()
 predictor = YieldPredictor()
 schemes_engine = SchemeEligibilityEngine()
 voice_agent = KrishiSathiAgent()
+disease_classifier = get_disease_classifier()
+mandi_tracker = get_mandi_tracker()
+whatsapp_service = get_whatsapp_service(voice_agent=voice_agent)
 
 FRONTEND_DIR = BASE_DIR / "frontend"
 
@@ -834,6 +840,134 @@ def api_nasa_intelligence(
         lat=lat,
         lon=lon,
     )
+
+
+# =============================================================================
+# FEATURE 1: CROP DISEASE DETECTION APIS (FastAPI)
+# =============================================================================
+@app.post("/api/disease/detect")
+async def api_disease_detect(request: Request, file: Optional[UploadFile] = File(None)):
+    image_bytes = None
+    lang = "hi"
+    if file:
+        image_bytes = await file.read()
+    else:
+        try:
+            body = await request.json()
+            b64 = body.get("image") or body.get("image_base64")
+            lang = body.get("lang") or lang
+            if b64:
+                import base64
+                if "," in b64:
+                    b64 = b64.split(",")[1]
+                image_bytes = base64.b64decode(b64)
+        except Exception:
+            pass
+
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="No image provided. Please upload a leaf photo.")
+    return disease_classifier.classify(image_bytes, lang=lang)
+
+
+@app.get("/api/disease/classes")
+def api_disease_classes():
+    return {
+        "status": "success",
+        "total_classes": len(PLANTVILLAGE_CLASSES),
+        "classes": PLANTVILLAGE_CLASSES
+    }
+
+
+# =============================================================================
+# FEATURE 2: LIVE MANDI PRICE TRACKER APIS (FastAPI)
+# =============================================================================
+@app.get("/api/mandi/prices")
+def api_mandi_prices(state: str = "Uttar Pradesh", district: str = "Meerut", crop: str = "Wheat", market: Optional[str] = None):
+    return {"status": "success", "data": mandi_tracker.get_price_record(state, district, crop, market)}
+
+
+@app.get("/api/mandi/states")
+def api_mandi_states():
+    return {"status": "success", "states": mandi_tracker.get_supported_states()}
+
+
+@app.get("/api/mandi/districts")
+def api_mandi_districts(state: str = "Uttar Pradesh"):
+    return {"status": "success", "state": state, "districts": mandi_tracker.get_districts_for_state(state)}
+
+
+@app.get("/api/mandi/crops")
+def api_mandi_crops(state: str = "Uttar Pradesh", district: str = "Meerut"):
+    return {
+        "status": "success",
+        "state": state,
+        "district": district,
+        "crops": mandi_tracker.get_crops_for_district(state, district),
+        "msp_catalog": OFFICIAL_MSP
+    }
+
+
+@app.get("/api/mandi/markets")
+def api_mandi_markets(state: str = "Uttar Pradesh", district: str = "Meerut", crop: str = "Wheat"):
+    return {"status": "success", "markets": mandi_tracker.get_markets(state, district, crop)}
+
+
+@app.get("/api/mandi/trend")
+def api_mandi_trend(state: str = "Uttar Pradesh", district: str = "Meerut", crop: str = "Wheat", market: Optional[str] = None):
+    rec = mandi_tracker.get_price_record(state, district, crop, market)
+    return {
+        "status": "success",
+        "market": rec.get("market"),
+        "crop": rec.get("crop"),
+        "modal_price": rec.get("modal_price"),
+        "history_14d": rec.get("history_14d", []),
+        "advisory": rec.get("advisory", {})
+    }
+
+
+# =============================================================================
+# FEATURE 3: KRISHISATHI AI ON WHATSAPP (FastAPI)
+# =============================================================================
+@app.get("/api/whatsapp/webhook")
+def api_whatsapp_webhook_get(request: Request):
+    params = request.query_params
+    mode = params.get("hub.mode")
+    token = params.get("hub.verify_token")
+    challenge = params.get("hub.challenge")
+    valid, res_challenge = whatsapp_service.verify_webhook(mode, token, challenge)
+    if valid:
+        return Response(content=res_challenge, media_type="text/plain")
+    return Response(content="Verification failed", status_code=403, media_type="text/plain")
+
+
+@app.post("/api/whatsapp/webhook")
+async def api_whatsapp_webhook_post(request: Request):
+    raw_payload = await request.body()
+    sig_header = request.headers.get("X-Hub-Signature-256")
+    if not whatsapp_service.verify_signature(raw_payload, sig_header):
+        raise HTTPException(status_code=401, detail="Signature verification failed")
+    payload = json.loads(raw_payload.decode("utf-8") or "{}")
+    return whatsapp_service.handle_incoming_webhook(payload)
+
+
+@app.post("/api/whatsapp/simulate")
+async def api_whatsapp_simulate(request: Request):
+    body = await request.json()
+    from_phone = body.get("from_phone") or "+919876543210"
+    message_text = body.get("message") or body.get("text") or ""
+    is_voice = bool(body.get("is_voice", False))
+    context = body.get("context") or {}
+    return whatsapp_service.simulate_message(from_phone, message_text, is_voice=is_voice, context=context)
+
+
+@app.get("/api/whatsapp/config")
+def api_whatsapp_config():
+    return {
+        "status": "success",
+        "webhook_url": "/api/whatsapp/webhook",
+        "webhook_verified_ready": bool(whatsapp_service.access_token and whatsapp_service.phone_number_id),
+        "api_version": whatsapp_service.api_version
+    }
 
 
 @app.get("/forecast")

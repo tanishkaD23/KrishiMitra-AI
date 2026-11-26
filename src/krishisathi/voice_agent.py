@@ -42,6 +42,7 @@ class KrishiSathiAgent:
         rag_pipeline: Optional[SchemeRAGPipeline] = None
     ):
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
+        self.gemini_api_key = os.getenv("GEMINI_API_KEY")
         raw_model = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
         self.model = "gpt-4o-mini" if raw_model in ("gpt-5.5", "gpt-5") else raw_model
         self._openai_client = None
@@ -115,9 +116,21 @@ class KrishiSathiAgent:
             }
 
         # -------------------------------------------------------------
-        # Stage 4: Answer Generation (OpenAI LLM or Expert Grounded Rules)
+        # Stage 4: Answer Generation (Google Gemini, OpenAI LLM, or Expert Grounded Rules)
         # -------------------------------------------------------------
-        # Try OpenAI LLM if configured
+        # 1. Try Google Gemini API first if configured (free tier, fast, high capacity)
+        if self.gemini_api_key and self.gemini_api_key.strip():
+            gemini_answer = self._call_gemini_llm(query_clean, context, lang_mode, retrieval)
+            if gemini_answer:
+                return {
+                    "answer": gemini_answer,
+                    "sources": retrieval.get("sources", []),
+                    "retrieval_mode": "gemini_live_llm",
+                    "verified": True,
+                    "lang": lang_mode
+                }
+
+        # 2. Try OpenAI LLM if configured
         is_mock_key = "sk-mock" in str(self.api_key or "")
         if self._openai_client and (is_mock_key or not KrishiSathiAgent._OPENAI_QUOTA_EXHAUSTED):
             llm_answer = self._call_openai_llm(query_clean, context, lang_mode, retrieval)
@@ -125,12 +138,12 @@ class KrishiSathiAgent:
                 return {
                     "answer": llm_answer,
                     "sources": retrieval.get("sources", []),
-                    "retrieval_mode": retrieval.get("retrieval_mode", "general"),
+                    "retrieval_mode": retrieval.get("retrieval_mode", "openai_llm"),
                     "verified": retrieval.get("verified", True),
                     "lang": lang_mode
                 }
 
-        # Fallback to local rule-based response engine
+        # 3. Fallback to local rule-based response engine
         fallback_answer = self._local_grounded_response(query_clean, context, lang_mode, retrieval)
         final_retrieval = self.last_rag_result or retrieval
         return {
@@ -140,6 +153,94 @@ class KrishiSathiAgent:
             "verified": final_retrieval.get("verified", True),
             "lang": lang_mode
         }
+
+    def _call_gemini_llm(
+        self,
+        query: str,
+        context: Dict[str, Any],
+        lang_mode: str,
+        retrieval: Dict[str, Any]
+    ) -> Optional[str]:
+        """Calls Google Gemini API (gemini-1.5-flash / gemini-2.0-flash) with injected ICAR context."""
+        api_key = (self.gemini_api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+        if not api_key:
+            return None
+
+        crop = context.get("crop") or (context.get("crops")[0] if context.get("crops") else "Wheat")
+        farmer_name = context.get("farmer_name", "Farmer Friend")
+        district = context.get("district", "Meerut")
+        state = context.get("state", "Uttar Pradesh")
+        plot_acres = context.get("plot_acres", 2.5)
+        growth_stage = context.get("growth_stage", "Tillering")
+        pred_yield = context.get("predicted_yield", "19.9")
+        range_q_ha = context.get("expected_range_q_ha", "44 - 54")
+
+        rag_text = retrieval.get("context_text", "").strip()
+        sources = retrieval.get("sources", [])
+        sources_str = ", ".join([f"{s['title']} ({s['url']})" for s in sources[:3]]) if sources else "Direct ICAR Agronomic Protocols"
+
+        if lang_mode == "en":
+            lang_instruction = "Respond in clear, respectful, practical English for Indian farmers with structured bullet points."
+        elif lang_mode == "hinglish":
+            lang_instruction = "Respond in natural conversational Hinglish (Hindi written in Roman English script) suited for mobile."
+        else:
+            lang_instruction = "हमेशा सरल, आदरणीय एवं स्पष्ट हिंदी (देवनागरी लिपि) में उत्तर दें। मुख्य सुझावों को बुलेट पॉइंट्स में लिखें।"
+
+        system_prompt = f"""You are 'KrishiSathi' (कृषिसाथी), an authoritative agricultural scientist and government scheme advisory AI for Indian farmers.
+
+Farmer & Plot Context:
+- Farmer: {farmer_name}
+- Location: {district}, {state}
+- Crop: {crop} | Landholding: {plot_acres} Acres | Growth Stage: {growth_stage}
+- Forecasted Yield: {pred_yield} Q/Acre ({range_q_ha} Q/Ha)
+
+Verified Grounding Knowledge:
+\"\"\"
+{rag_text if rag_text else "Apply certified ICAR packages of practices, Indian agronomy standards, central schemes (PM-KISAN, PMFBY, KCC, PM-KUSUM), and state guidelines."}
+\"\"\"
+Sources Consulted: {sources_str}
+
+Guidelines:
+1. {lang_instruction}
+2. Provide actionable, practical advice for any crop, pest, disease, fertilizer (NPK/DAP/Urea), irrigation timing, weed control, or government scheme.
+3. Be respectful, encouraging, and accurate. Mention official portals (pmkisan.gov.in, pmfby.gov.in, etc.) when discussing schemes.
+"""
+
+        gemini_models = ["gemini-1.5-flash", "gemini-2.0-flash", "gemini-2.5-flash"]
+        for g_model in gemini_models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent?key={api_key}"
+            payload = {
+                "systemInstruction": {
+                    "parts": [{"text": system_prompt}]
+                },
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [{"text": query}]
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": 0.4,
+                    "maxOutputTokens": 800
+                }
+            }
+
+            try:
+                import requests
+                res = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=8.0)
+                if res.status_code == 200:
+                    data = res.json()
+                    candidates = data.get("candidates") or []
+                    if candidates:
+                        parts = candidates[0].get("content", {}).get("parts", [])
+                        if parts and "text" in parts[0]:
+                            return parts[0]["text"].strip()
+                else:
+                    logger.warning(f"Gemini API ({g_model}) returned HTTP {res.status_code}: {res.text[:120]}")
+            except Exception as e:
+                logger.warning(f"Gemini call to {g_model} failed: {e}")
+
+        return None
 
     def _call_openai_llm(
         self,

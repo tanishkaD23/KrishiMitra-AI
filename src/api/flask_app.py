@@ -49,6 +49,10 @@ from src.api.platform_services import (
     fetch_nasa_power_intelligence,
 )
 
+from src.disease.disease_classifier import get_disease_classifier, PLANTVILLAGE_CLASSES, DISEASE_KNOWLEDGE
+from src.mandi.mandi_tracker import get_mandi_tracker, OFFICIAL_MSP
+from src.whatsapp.whatsapp_service import get_whatsapp_service
+
 FRONTEND_DIR = BASE_DIR / "frontend"
 
 app = Flask(__name__, static_folder=str(FRONTEND_DIR), template_folder=str(FRONTEND_DIR))
@@ -60,6 +64,9 @@ ensure_platform_tables()
 predictor = YieldPredictor()
 schemes_engine = SchemeEligibilityEngine()
 voice_agent = KrishiSathiAgent()
+disease_classifier = get_disease_classifier()
+mandi_tracker = get_mandi_tracker()
+whatsapp_service = get_whatsapp_service(voice_agent=voice_agent)
 
 
 @app.route("/")
@@ -586,6 +593,175 @@ def flask_nasa_intelligence():
         lat=lat,
         lon=lon,
     ))
+
+
+# =============================================================================
+# FEATURE 1: CROP DISEASE DETECTION APIS (PlantVillage Deep Learning)
+# =============================================================================
+@app.route("/api/disease/detect", methods=["POST"])
+def flask_disease_detect():
+    """Detects crop disease from uploaded leaf image file or base64 data URL."""
+    lang = request.form.get("lang") or request.args.get("lang") or "hi"
+    image_bytes = None
+
+    # Check multipart file upload
+    if "image" in request.files:
+        image_bytes = request.files["image"].read()
+    elif "file" in request.files:
+        image_bytes = request.files["file"].read()
+    else:
+        # Check JSON payload for base64 encoded image
+        data = request.get_json(silent=True) or {}
+        b64 = data.get("image") or data.get("image_base64")
+        lang = data.get("lang") or lang
+        if b64:
+            if "," in b64:
+                b64 = b64.split(",")[1]
+            try:
+                import base64
+                image_bytes = base64.b64decode(b64)
+            except Exception as e:
+                return jsonify({"status": "error", "message": f"Invalid base64 image: {str(e)}"}), 400
+
+    if not image_bytes:
+        return jsonify({
+            "status": "error",
+            "error_code": "NO_IMAGE_PROVIDED",
+            "message": "No image file provided. Please upload or capture a leaf photo.",
+            "message_hi": "कोई फोटो प्राप्त नहीं हुई। कृपया पत्ती की फोटो अपलोड करें।"
+        }), 400
+
+    result = disease_classifier.classify(image_bytes, lang=lang)
+    return jsonify(result)
+
+
+@app.route("/api/disease/classes")
+def flask_disease_classes():
+    """Returns the list of 38 PlantVillage crop disease classes supported."""
+    return jsonify({
+        "status": "success",
+        "total_classes": len(PLANTVILLAGE_CLASSES),
+        "classes": PLANTVILLAGE_CLASSES,
+        "knowledge_catalog": DISEASE_KNOWLEDGE
+    })
+
+
+# =============================================================================
+# FEATURE 2: LIVE MANDI PRICE TRACKER APIS (Agmarknet Intelligence)
+# =============================================================================
+@app.route("/api/mandi/prices")
+def flask_mandi_prices():
+    """Returns verified Agmarknet APMC prices, 14-day history, and 'Sell Now or Wait' advisory."""
+    state = request.args.get("state", "Uttar Pradesh")
+    district = request.args.get("district", "Meerut")
+    crop = request.args.get("crop", "Wheat")
+    market = request.args.get("market")
+    record = mandi_tracker.get_price_record(state=state, district=district, crop=crop, market=market)
+    return jsonify({"status": "success", "data": record})
+
+
+@app.route("/api/mandi/states")
+def flask_mandi_states():
+    """Lists states supported by the Mandi Price Intelligence module."""
+    return jsonify({"status": "success", "states": mandi_tracker.get_supported_states()})
+
+
+@app.route("/api/mandi/districts")
+def flask_mandi_districts():
+    state = request.args.get("state", "Uttar Pradesh")
+    return jsonify({"status": "success", "state": state, "districts": mandi_tracker.get_districts_for_state(state)})
+
+
+@app.route("/api/mandi/crops")
+def flask_mandi_crops():
+    state = request.args.get("state", "Uttar Pradesh")
+    district = request.args.get("district", "Meerut")
+    return jsonify({
+        "status": "success",
+        "state": state,
+        "district": district,
+        "crops": mandi_tracker.get_crops_for_district(state, district),
+        "msp_catalog": OFFICIAL_MSP
+    })
+
+
+@app.route("/api/mandi/markets")
+def flask_mandi_markets():
+    state = request.args.get("state", "Uttar Pradesh")
+    district = request.args.get("district", "Meerut")
+    crop = request.args.get("crop", "Wheat")
+    return jsonify({"status": "success", "markets": mandi_tracker.get_markets(state, district, crop)})
+
+
+@app.route("/api/mandi/trend")
+def flask_mandi_trend():
+    state = request.args.get("state", "Uttar Pradesh")
+    district = request.args.get("district", "Meerut")
+    crop = request.args.get("crop", "Wheat")
+    market = request.args.get("market")
+    record = mandi_tracker.get_price_record(state=state, district=district, crop=crop, market=market)
+    return jsonify({
+        "status": "success",
+        "market": record.get("market"),
+        "crop": record.get("crop"),
+        "modal_price": record.get("modal_price"),
+        "history_14d": record.get("history_14d", []),
+        "advisory": record.get("advisory", {})
+    })
+
+
+# =============================================================================
+# FEATURE 3: KRISHISATHI AI ON WHATSAPP (Webhook & Business Integration)
+# =============================================================================
+@app.route("/api/whatsapp/webhook", methods=["GET"])
+def flask_whatsapp_webhook_get():
+    """Meta WhatsApp Cloud API Webhook Verification."""
+    mode = request.args.get("hub.mode")
+    token = request.args.get("hub.verify_token")
+    challenge = request.args.get("hub.challenge")
+    valid, res_challenge = whatsapp_service.verify_webhook(mode, token, challenge)
+    if valid:
+        return Response(res_challenge, status=200, mimetype="text/plain")
+    return Response("Verification failed", status=403, mimetype="text/plain")
+
+
+@app.route("/api/whatsapp/webhook", methods=["POST"])
+def flask_whatsapp_webhook_post():
+    """Meta WhatsApp Cloud API Incoming Message Processor."""
+    raw_payload = request.get_data()
+    sig_header = request.headers.get("X-Hub-Signature-256")
+    if not whatsapp_service.verify_signature(raw_payload, sig_header):
+        return jsonify({"status": "error", "message": "Signature verification failed"}), 401
+
+    payload = request.get_json(force=True, silent=True) or {}
+    res = whatsapp_service.handle_incoming_webhook(payload)
+    return jsonify(res), 200
+
+
+@app.route("/api/whatsapp/simulate", methods=["POST"])
+def flask_whatsapp_simulate():
+    """Interactive simulator for testing KrishiSathi WhatsApp AI from dashboard or automated tests."""
+    data = request.get_json(force=True, silent=True) or {}
+    from_phone = data.get("from_phone") or data.get("phone") or "+919876543210"
+    message_text = data.get("message") or data.get("text") or data.get("query") or ""
+    is_voice = bool(data.get("is_voice", False))
+    context = data.get("context") or {}
+    res = whatsapp_service.simulate_message(from_phone, message_text, is_voice=is_voice, context=context)
+    return jsonify(res)
+
+
+@app.route("/api/whatsapp/config")
+def flask_whatsapp_config():
+    """Returns WhatsApp Business webhook status without exposing credentials."""
+    return jsonify({
+        "status": "success",
+        "webhook_url": "/api/whatsapp/webhook",
+        "webhook_verified_ready": bool(whatsapp_service.access_token and whatsapp_service.phone_number_id),
+        "verify_token_set": bool(whatsapp_service.verify_token),
+        "phone_number_id_configured": bool(whatsapp_service.phone_number_id),
+        "api_version": whatsapp_service.api_version,
+        "supported_features": ["text_messages", "voice_notes", "hindi_bilingual", "rag_guidelines"]
+    })
 
 
 @app.route("/<path:path>")
